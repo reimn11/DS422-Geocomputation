@@ -1,0 +1,576 @@
+---
+title: "GIS & Coffee: Kissa Kaimukī"
+subtitle: "Making the spatial case for a Japanese kissaten-style café on Waiʻalae Avenue"
+author: "Rei Miyashiro Nakaima"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#reticulate::use_condaenv("geosam", required = TRUE)
+```
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(sf)
+library(osmdata)
+library(tidycensus)
+library(tigris)
+library(lehdr)
+library(mapboxapi)
+library(leaflet)
+library(patchwork)
+library(kableExtra)
+
+options(tigris_use_cache = TRUE)
+sf_use_s2(FALSE)
+
+# Run these once in the console (NOT in the qmd) if you haven't already:
+# census_api_key("YOUR_KEY", install = TRUE)
+# mb_access_token("pk.YOUR_MAPBOX_TOKEN", install = TRUE)
+
+hi_crs <- 32604   # UTM zone 4N, meters, good for Oʻahu
+```
+
+## Step 1 – Logo
+
+![](logo.png){width="300" fig-align="center"}
+
+**Kissa Kaimukī** (喫茶 = *kissa*, the Japanese word for a traditional coffee house) is a small kissaten-style café: hand-poured single-origin coffee, thick-cut Japanese *shokupan* toast, quiet seating for studying and working, and Hawaiʻi-grown beans from Kaʻū and Kona.
+
+## Step 2 – Finding a location
+
+The space I chose is **the ground-floor retail space in Lafite Plaza, 3457 Waiʻalae Avenue in Kaimukī** ([LoopNet listing](https://www.loopnet.com/Listing/3457-Waialae-Ave-Honolulu-HI/37461853/)). It is a 2,789 sq ft retail space leasing for \$48 per sq ft per year, which works out to about \$134,000 a year (around \$11,200 a month) before other costs. The listing photos show it was already fitted out for food service, and it comes with a walk-in refrigerator, a grease trap, five A/C units and second-floor parking with a ramp. That cuts down a lot of the build-out cost for a café. Kaimukī sits between Chaminade University, UH Mānoa and Kapahulu, on a walkable commercial strip with frequent bus service.
+
+```{r}
+#| label: shop-location
+shop_info <- tibble(
+  name    = "Kissa Kaimukī",
+  address = "3457 Waialae Ave, Honolulu, HI 96816",
+  lon     = -157.8031903,
+  lat     = 21.2854198
+)
+
+shop     <- st_as_sf(shop_info, coords = c("lon", "lat"), crs = 4326)
+shop_utm <- st_transform(shop, hi_crs)
+
+leaflet(shop) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addMarkers(popup = ~paste0("<b>", name, "</b><br>", address)) |>
+  setView(lng = shop_info$lon, lat = shop_info$lat, zoom = 16)
+```
+
+## Step 3 – Mapping the competition
+
+```{r}
+#| label: osm-cafes
+oahu_bb <- c(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.73)
+
+cafe_query <- opq(bbox = oahu_bb, timeout = 180) |>
+  add_osm_features(features = list("amenity" = "cafe", "shop" = "coffee"))
+
+osm_raw <- osmdata_sf(cafe_query)
+
+cafe_points <- as.data.frame(osm_raw$osm_points)
+
+# Cafés can be mapped in OSM as points OR as building polygons, so keep both.
+# Polygon vertices also show up in osm_points without names, so filter those out.
+keep_cafes <- function(x, centroid = FALSE) {
+  if (is.null(x) || nrow(x) == 0) return(NULL)
+  for (col in c("name", "amenity", "shop", "brand")) {
+    if (!col %in% names(x)) x[[col]] <- NA_character_
+  }
+  x <- x |>
+    filter(!is.na(name), amenity %in% "cafe" | shop %in% "coffee") |>
+    select(osm_id, name, amenity, shop, brand) |>
+    st_transform(hi_crs)
+  if (centroid) x <- st_centroid(x)
+  x
+}
+
+cafes <- list(
+  keep_cafes(osm_raw$osm_points),
+  keep_cafes(osm_raw$osm_polygons, centroid = TRUE),
+  keep_cafes(osm_raw$osm_multipolygons, centroid = TRUE)
+) |>
+  compact() |>
+  do.call(what = rbind) |>
+  mutate(
+    dist_m = as.numeric(st_distance(geometry, shop_utm)[, 1]),
+    band   = cut(dist_m, c(0, 500, 1000, 2000, Inf),
+                 labels = c("< 500 m", "500 m – 1 km", "1 – 2 km", "> 2 km"))
+  )
+
+n_oahu <- nrow(cafes)
+n_500  <- sum(cafes$dist_m <= 500)
+n_1k   <- sum(cafes$dist_m <= 1000)
+n_2k   <- sum(cafes$dist_m <= 2000)
+```
+
+OpenStreetMap lists **`r n_oahu`** named cafés and coffee shops on Oʻahu. Around my location there are **`r n_500`** within 500 m, **`r n_1k`** within 1 km and **`r n_2k`** within 2 km.
+
+```{r}
+#| label: competition-map
+band_pal <- colorFactor(c("#b2182b", "#ef8a62", "#fddbc7", "#999999"), cafes$band)
+cafes_ll <- st_transform(cafes, 4326)
+
+leaflet() |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addCircles(data = shop, radius = c(500), color = "#1e6e6e", fill = FALSE, weight = 2) |>
+  addCircles(data = shop, radius = c(1000), color = "#1e6e6e", fill = FALSE, weight = 2, dashArray = "4") |>
+  addCircles(data = shop, radius = c(2000), color = "#1e6e6e", fill = FALSE, weight = 1, dashArray = "8") |>
+  addCircleMarkers(data = cafes_ll, radius = 5, stroke = FALSE, fillOpacity = 0.9,
+                   color = ~band_pal(band),
+                   popup = ~paste0("<b>", name, "</b><br>", round(dist_m), " m away")) |>
+  addMarkers(data = shop, popup = "Kissa Kaimukī") |>
+  addLegend(pal = band_pal, values = cafes$band, title = "Distance from shop") |>
+  setView(lng = shop_info$lon, lat = shop_info$lat, zoom = 14)
+```
+
+```{r}
+#| label: nearest-table
+cafes |>
+  st_drop_geometry() |>
+  arrange(dist_m) |>
+  slice_head(n = 10) |>
+  transmute(Café = name, `Chain / brand` = coalesce(brand, "—"),
+            `Distance (m)` = round(dist_m)) |>
+  kbl(caption = "Ten closest competitors") |>
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = FALSE)
+```
+
+**Is the competition tough?** Yes, at least on paper. There are seven cafés and tea shops within about 560 m, and The Curb Kaimukī is only 40 m away, so Kissa Kaimukī would open in the middle of an established coffee street. None of the ten closest competitors are national chains, though. They are all local, independent shops, so there is no Starbucks-style price competition, and Kaimukī customers are clearly used to paying for specialty drinks. About half of these places (Daily Whisk Matcha, Teapresso Bar, Cowcow's Tea) focus on matcha, tea, or boba drinks rather than coffee, and most of them are built around drinks to go.
+
+Kissa Kaimukī would stand apart in three ways: **(1) a slow-coffee kissaten experience** with hand pour-over, siphon coffee, and quiet seating where people can stay, read, or study; **(2) a real Japanese food menu** (shokupan toast, tamago sando, purin) instead of drinks only; and (**3) Hawaiʻi-grown beans from Kaʻū and Kona**, which appeal to locals and to visitors coming from Waikīkī.
+
+## Step 4.1 – Resident customer demographics
+
+```{r}
+#| label: acs-pull
+acs_vars <- c(
+  total_pop = "B01001_001",
+  m_18_19 = "B01001_007", m_20 = "B01001_008", m_21 = "B01001_009",
+  m_22_24 = "B01001_010", m_25_29 = "B01001_011", m_30_34 = "B01001_012",
+  f_18_19 = "B01001_031", f_20 = "B01001_032", f_21 = "B01001_033",
+  f_22_24 = "B01001_034", f_25_29 = "B01001_035", f_30_34 = "B01001_036",
+  med_hh_income = "B19013_001",
+  commuters = "B08301_001", transit = "B08301_010", bike = "B08301_018",
+  walk = "B08301_019", wfh = "B08301_021",
+  school_pop = "B14001_001", college_ug = "B14001_008", college_grad = "B14001_009",
+  pop_25plus = "B15003_001", bachelors = "B15003_022", masters = "B15003_023",
+  professional = "B15003_024", doctorate = "B15003_025",
+  med_gross_rent = "B25064_001"
+)
+
+derive_vars <- function(df) {
+  df |>
+    mutate(
+      young_adults  = rowSums(across(matches("^[mf]_\\d.*E$"))),
+      pct_18_34     = young_adults / total_popE,
+      pct_college   = (college_ugE + college_gradE) / school_popE,
+      pct_ba_plus   = (bachelorsE + mastersE + professionalE + doctorateE) / pop_25plusE,
+      pct_walk_bike_transit = (transitE + bikeE + walkE) / commutersE,
+      pct_wfh       = wfhE / commutersE
+    )
+}
+
+hon_tracts <- get_acs(
+  geography = "tract", state = "HI", county = "Honolulu",
+  variables = acs_vars, year = 2023, survey = "acs5",
+  geometry = TRUE, output = "wide"
+) |>
+  derive_vars() |>
+  st_transform(hi_crs)
+
+hon_county <- get_acs(
+  geography = "county", state = "HI", county = "Honolulu",
+  variables = acs_vars, year = 2023, survey = "acs5", output = "wide"
+) |>
+  derive_vars()
+
+shop_tract <- st_filter(hon_tracts, shop_utm)
+nbhd       <- st_filter(hon_tracts, st_buffer(shop_utm, 3000))   # tracts within 3 km
+```
+
+My shop is in **`r shop_tract$NAME`**.
+
+```{r}
+#| label: acs-maps
+#| fig-height: 9
+#| fig-width: 10
+map_var <- function(var, title, labeller = scales::percent) {
+  ggplot(nbhd) +
+    geom_sf(aes(fill = .data[[var]]), color = "white", linewidth = 0.2) +
+    geom_sf(data = shop_tract, fill = NA, color = "black", linewidth = 0.8) +
+    geom_sf(data = shop_utm, shape = 21, size = 3, fill = "#1e6e6e", color = "white") +
+    scale_fill_viridis_c(option = "mako", direction = -1, labels = labeller, name = NULL) +
+    labs(title = title) +
+    theme_void(base_size = 10)
+}
+
+(map_var("pct_18_34", "Share of residents aged 18–34") |
+   map_var("pct_college", "Share enrolled in college / grad school")) /
+  (map_var("med_hh_incomeE", "Median household income", scales::dollar) |
+     map_var("pct_walk_bike_transit", "Commute by walking, bike or transit"))
+```
+
+```{r}
+#| label: acs-table
+summ <- function(df, label) {
+  if (inherits(df, "sf")) df <- st_drop_geometry(df)
+  df |>
+    summarise(
+      `Population` = sum(total_popE),
+      `Age 18–34` = sum(young_adults) / sum(total_popE),
+      `In college / grad school` = sum(college_ugE + college_gradE) / sum(school_popE),
+      `Bachelor's or higher (25+)` =
+        sum(bachelorsE + mastersE + professionalE + doctorateE) / sum(pop_25plusE),
+      `Walk / bike / transit to work` = sum(transitE + bikeE + walkE) / sum(commutersE),
+      `Work from home` = sum(wfhE) / sum(commutersE)
+    ) |>
+    mutate(Area = label, .before = 1)
+}
+
+acs_tbl <- bind_rows(
+  summ(shop_tract, "Shop tract"),
+  summ(nbhd, "Tracts within 3 km"),
+  summ(hon_county, "Honolulu County")
+)
+
+acs_tbl |>
+  mutate(across(`Age 18–34`:`Work from home`, \(x) scales::percent(x, accuracy = 0.1)),
+         Population = scales::comma(Population)) |>
+  bind_cols(`Median HH income` = scales::dollar(c(shop_tract$med_hh_incomeE, NA, hon_county$med_hh_incomeE)),
+            `Median gross rent` = scales::dollar(c(shop_tract$med_gross_rentE, NA, hon_county$med_gross_rentE))) |>
+  kbl(caption = "ACS 2019–2023 5-year estimates") |>
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+```
+
+The maps show that Kissa Kaimukī sits on the boundary between two different customer groups. The tract directly northwest of the shop is over 60% young adults and about 60% college students, and roughly half its workers walk, bike, or take the bus, which points to a large student population within walking distance. The shop's own tract is different: only 21.4% of its 3,236 residents are 18–34 and 7.2% are enrolled in college, but 40.3% of adults have a bachelor's degree or higher and the median household income is \$131,146. That makes it an established, well-educated neighborhood that can easily support specialty coffee prices. Only 10.7% of workers in the tract walk, bike, or take transit, and 8.9% work from home, so the café can also serve local remote workers looking for a place to sit during the day. In short, the shop can draw students and young adults from next door and higher-income residents from its own tract and the wealthier areas to the east.
+
+## Step 4.2 – Working customer demographics
+
+```{r}
+#| label: lodes-pull
+# Workplace Area Characteristics: jobs located in each tract
+wac <- grab_lodes(
+  state = "hi", year = 2022, lodes_type = "wac",
+  job_type = "JT00", segment = "S000", agg_geo = "tract"
+) |>
+  rename(GEOID = w_tract) |>
+  mutate(GEOID = as.character(GEOID))
+
+jobs <- hon_tracts |>
+  select(GEOID, NAME) |>
+  inner_join(wac, by = "GEOID") |>
+  mutate(
+    area_km2      = as.numeric(st_area(geometry)) / 1e6,
+    jobs_per_km2  = C000 / area_km2,
+    pct_young_wkr = CA01 / C000,   # workers age 29 or younger
+    pct_high_earn = CE03 / C000    # earning more than $3,333 / month
+  )
+
+jobs_nbhd <- filter(jobs, GEOID %in% nbhd$GEOID)
+shop_jobs <- filter(jobs, GEOID == shop_tract$GEOID)
+```
+
+There are **`r scales::comma(shop_jobs$C000)`** jobs located in the shop's tract (LODES 2022), and **`r scales::comma(sum(jobs_nbhd$C000))`** jobs in the tracts within 3 km.
+
+```{r}
+#| label: lodes-maps
+#| fig-height: 5
+#| fig-width: 12
+map_jobs <- function(var, title, labeller) {
+  ggplot(jobs_nbhd) +
+    geom_sf(aes(fill = .data[[var]]), color = "white", linewidth = 0.2) +
+    geom_sf(data = shop_tract, fill = NA, color = "black", linewidth = 0.8) +
+    geom_sf(data = shop_utm, shape = 21, size = 3, fill = "#1e6e6e", color = "white") +
+    scale_fill_viridis_c(option = "rocket", direction = -1, labels = labeller, name = NULL) +
+    labs(title = title) +
+    theme_void(base_size = 10)
+}
+
+map_jobs("jobs_per_km2", "Jobs per km²", scales::comma) |
+  map_jobs("pct_young_wkr", "Share of workers aged ≤ 29", scales::percent) |
+  map_jobs("pct_high_earn", "Share of jobs paying > $3,333/mo", scales::percent)
+```
+
+```{r}
+#| label: lodes-industry
+industry_labels <- c(
+  CNS01 = "Agriculture", CNS02 = "Mining", CNS03 = "Utilities", CNS04 = "Construction",
+  CNS05 = "Manufacturing", CNS06 = "Wholesale", CNS07 = "Retail", CNS08 = "Transportation",
+  CNS09 = "Information", CNS10 = "Finance & insurance", CNS11 = "Real estate",
+  CNS12 = "Professional services", CNS13 = "Management", CNS14 = "Admin & support",
+  CNS15 = "Education", CNS16 = "Health care", CNS17 = "Arts & recreation",
+  CNS18 = "Food & accommodation", CNS19 = "Other services", CNS20 = "Public admin"
+)
+
+industry_jobs <- jobs_nbhd |>
+  st_drop_geometry() |>
+  summarise(across(starts_with("CNS"), sum)) |>
+  pivot_longer(everything(), names_to = "code", values_to = "jobs") |>
+  mutate(industry = industry_labels[code]) |>
+  arrange(desc(jobs))
+
+top_industry <- industry_jobs$industry[1]
+
+industry_jobs |>
+  slice_head(n = 10) |>
+  ggplot(aes(jobs, fct_reorder(industry, jobs))) +
+  geom_col(fill = "#1e6e6e") +
+  scale_x_continuous(labels = scales::comma) +
+  labs(x = "Jobs within 3 km", y = NULL, title = "Top industries of people who work near the shop") +
+  theme_minimal()
+```
+
+```{r}
+oahu_box <- st_as_sfc(st_bbox(c(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.73),
+                              crs = 4326)) |>
+  st_transform(hi_crs)
+
+hon_tracts |>
+  st_filter(oahu_box) |>
+  select(GEOID) |>
+  left_join(od, by = "GEOID") |>
+  ggplot() +
+  geom_sf(aes(fill = workers), color = "white", linewidth = 0.05) +
+  geom_sf(data = shop_utm, shape = 21, size = 3, fill = "#1e6e6e", color = "white") +
+  scale_fill_viridis_c(option = "rocket", direction = -1, na.value = "grey92",
+                       name = "Workers") +
+  labs(title = "Home tracts of people who work in the shop's tract") +
+  theme_void()
+```
+
+Most people who work in the shop's tract live nearby in East Honolulu, especially Pālolo Valley just to the north and the ridges toward ʻĀina Haina and Hawaiʻi Kai. A smaller number commute from Windward and Central Oʻahu, and those commuters are the kind of customers who would stop for coffee on the drive in.
+
+The LODES data shows a large daytime workforce around the shop. The two biggest industries within 3 km are food and accommodation (about 22,000 jobs, mostly in Waikīkī) and education (about 14,000 jobs, including UH Mānoa, Chaminade, and nearby schools), followed by retail, health care, and professional services. About a quarter of the workers in the shop's tract are 29 or younger, and some tracts just to the south are close to 40%, which fits the young, coffee-drinking customers Kissa Kaimukī is aiming for. Education workers in particular, such as faculty, staff, and graduate students, keep regular weekday hours and are likely to want a quiet place to grab coffee before class or to work in the afternoon. Most people who work in the shop's tract live nearby in East Honolulu, especially Pālolo Valley just to the north and the ridges toward ʻĀina Haina and Hawaiʻi Kai. A smaller number commute from Windward and Central Oʻahu, and those commuters are the kind of customers who would stop for coffee on the drive in.
+
+## Step 5 – What's nearby?
+
+Many of my customers will be grabbing coffee on the way to work or class, so I compare a **5-minute drive at 7:30 AM on a weekday (rush-hour traffic)** with the same drive in free-flow traffic, plus a **10-minute walk**.
+
+```{r}
+#| label: isochrones
+# depart_at must be a future weekday morning (local time) when you render
+drive_rush <- mb_isochrone(shop, profile = "driving-traffic", time = 5, 
+                           depart_at = "2026-12-03T07:30") |> mutate(type = "5-min drive (7:30 AM)")
+drive_free <- mb_isochrone(shop, profile = "driving", time = 5) |> mutate(type = "5-min drive (no traffic)")
+walk_10    <- mb_isochrone(shop, profile = "walking", time = 10) |> mutate(type = "10-min walk")
+
+isos <- bind_rows(drive_free, drive_rush, walk_10) |>
+  st_transform(hi_crs) |>
+  mutate(area_km2 = as.numeric(st_area(geometry)) / 1e6)
+```
+
+```{r}
+#| label: nearby-osm
+iso_bb <- st_bbox(st_transform(drive_free, 4326))
+
+poi_raw <- opq(bbox = iso_bb, timeout = 120) |>
+  add_osm_features(features = list(
+    "amenity" = "school", "amenity" = "university", "amenity" = "college",
+    "amenity" = "library", "amenity" = "hospital", "amenity" = "clinic"
+  )) |>
+  osmdata_sf()
+
+keep_poi <- function(x, centroid = FALSE) {
+  if (is.null(x) || nrow(x) == 0) return(NULL)
+  if (!"name" %in% names(x)) x$name <- NA_character_
+  x <- x |>
+    filter(!is.na(name), !is.na(amenity)) |>
+    select(name, amenity) |>
+    st_transform(hi_crs)
+  if (centroid) x <- st_centroid(x)
+  x
+}
+
+pois <- list(
+  keep_poi(poi_raw$osm_points),
+  keep_poi(poi_raw$osm_polygons, centroid = TRUE)
+) |>
+  compact() |>
+  do.call(what = rbind) |>
+  distinct(name, amenity, .keep_all = TRUE)
+```
+
+```{r}
+#| label: iso-map
+iso_pal <- colorFactor(c("#c6dbef", "#2171b5", "#e6550d"),
+                       levels = c("5-min drive (no traffic)", "5-min drive (7:30 AM)", "10-min walk"))
+poi_pal <- colorFactor("Dark2", pois$amenity)
+
+leaflet() |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addPolygons(data = st_transform(isos, 4326), color = ~iso_pal(type),
+              fillOpacity = 0.25, weight = 2, popup = ~type) |>
+  addCircleMarkers(data = st_transform(pois, 4326), radius = 4, stroke = FALSE,
+                   fillOpacity = 0.9, color = ~poi_pal(amenity),
+                   popup = ~paste0(name, " (", amenity, ")"), group = "Schools & services") |>
+  addCircleMarkers(data = cafes_ll, radius = 3, color = "#b2182b", stroke = FALSE,
+                   fillOpacity = 0.7, popup = ~name, group = "Competing cafés") |>
+  addMarkers(data = shop, popup = "Kissa Kaimukī") |>
+  addLegend(pal = iso_pal, values = isos$type, title = "Isochrone") |>
+  addLegend(pal = poi_pal, values = pois$amenity, title = "Nearby") |>
+  addLayersControl(overlayGroups = c("Schools & services", "Competing cafés"))
+```
+
+```{r}
+#| label: iso-summary
+# Estimate residents and jobs inside each isochrone with area-weighted interpolation
+iso_stats <- map_dfr(seq_len(nrow(isos)), function(i) {
+  iso <- isos[i, "type"]
+  tibble(
+    type      = iso$type,
+    area_km2  = isos$area_km2[i],
+    residents = sum(st_interpolate_aw(select(hon_tracts, total_popE), iso, extensive = TRUE)$total_popE),
+    jobs      = sum(st_interpolate_aw(select(jobs, C000), iso, extensive = TRUE)$C000),
+    cafes     = nrow(st_filter(cafes, iso)),
+    schools_services = nrow(st_filter(pois, iso))
+  )
+})
+
+iso_stats |>
+  mutate(area_km2 = round(area_km2, 2),
+         across(c(residents, jobs), scales::comma)) |>
+  kbl(col.names = c("Catchment", "Area (km²)", "Residents (est.)", "Jobs (est.)",
+                    "Competing cafés", "Schools / health / library")) |>
+  kable_styling(bootstrap_options = c("striped", "condensed"))
+
+rush_loss <- 1 - iso_stats$area_km2[iso_stats$type == "5-min drive (7:30 AM)"] /
+                 iso_stats$area_km2[iso_stats$type == "5-min drive (no traffic)"]
+```
+
+Morning traffic shrinks the 5-minute drive area by about `r scales::percent(rush_loss, 1)`, and the number of residents the shop can reach drops from about 29,700 to 23,200, with jobs falling from about 8,800 to 6,200.
+
+However, traffic cuts off competitors even faster: the number of competing cafés within a 5-minute drive falls from 15 to 8, so at 7:30 AM there are about 2,900 residents per café compared with about 2,000 in free-flow traffic. Rush hour therefore works in Kissa Kaimukī's favor, because drivers from Pālolo and East Honolulu have fewer options on their way in. The 10-minute walk is more crowded, with 7 cafés serving about 6,800 residents and 2,900 jobs, along with 5 schools, health facilities, and libraries. On foot, the shop competes directly with The Curb and the other Waiʻalae Avenue cafés, so for walk-in customers the kissaten experience and food menu will matter more than location alone.
+
+## Step 6 – Do you need a generator?
+
+## Data not available at the time of submission.
+
+12:36に撮った、黄色い「Co
+
+```{r}
+#| label: eaglei-load
+cache_file <- "data/eaglei_honolulu_2025.rds"
+
+if (!file.exists(cache_file)) {
+  raw <- data.table::fread("data/eaglei_outages_2025.csv")
+  # older EAGLE-I files call the customers-out column "sum"
+  if ("sum" %in% names(raw)) data.table::setnames(raw, "sum", "customers_out")
+  raw[as.integer(fips_code) == 15003] |>
+    as_tibble() |>
+    saveRDS(cache_file)
+  rm(raw); gc()
+}
+
+hon_out <- readRDS(cache_file) |>
+  # EAGLE-I timestamps are treated as UTC here; check the dataset's README and
+  # drop the with_tz() if your file is already in local time
+  mutate(time = with_tz(as_datetime(run_start_time, tz = "UTC"), "Pacific/Honolulu")) |>
+  arrange(time)
+```
+
+EAGLE-I records how many customers are out every 15 minutes. With \~300,000 customers, a handful of people are almost always out somewhere on the island, so I count an **outage event** as a continuous run of 15-minute intervals with at least **100 customers** out.
+
+```{r}
+#| label: eaglei-events
+min_customers <- 100
+
+events <- hon_out |>
+  filter(customers_out >= min_customers) |>
+  mutate(new_event = is.na(lag(time)) | difftime(time, lag(time), units = "mins") > 15,
+         event_id = cumsum(new_event)) |>
+  group_by(event_id) |>
+  summarise(start = min(time), end = max(time) + minutes(15),
+            peak_customers = max(customers_out), .groups = "drop") |>
+  mutate(hours = as.numeric(difftime(end, start, units = "hours")))
+
+n_events  <- nrow(events)
+big_event <- slice_max(events, peak_customers, n = 1)
+```
+
+In 2025, Honolulu County had **`r n_events`** outage events affecting at least `r min_customers` customers. The largest peaked at **`r scales::comma(big_event$peak_customers)`** customers on `r format(big_event$start, "%B %d")`.
+
+```{r}
+#| label: eaglei-plot
+#| fig-width: 10
+#| fig-height: 4
+ggplot(hon_out, aes(time, customers_out)) +
+  geom_line(color = "#4a2e20", linewidth = 0.3) +
+  geom_hline(yintercept = min_customers, linetype = "dashed", color = "#1e6e6e") +
+  scale_y_continuous(labels = scales::comma) +
+  scale_x_datetime(date_breaks = "1 month", date_labels = "%b") +
+  labs(title = "Customers without power, Honolulu County, 2025",
+       subtitle = "EAGLE-I, 15-minute intervals; dashed line = event threshold",
+       x = NULL, y = "Customers out") +
+  theme_minimal()
+```
+
+```{r}
+#| label: eaglei-monthly
+events |>
+  count(month = floor_date(start, "month")) |>
+  ggplot(aes(month, n)) +
+  geom_col(fill = "#1e6e6e") +
+  scale_x_datetime(date_labels = "%b") +
+  labs(title = "Outage events per month", x = NULL, y = "Events") +
+  theme_minimal()
+```
+
+<!-- TODO: decide — e.g. "outages are frequent but short, so a battery backup for the espresso/refrigeration is enough instead of a full generator." -->
+
+## Bonus – ML-predicted solar
+
+```{=html}
+<!-- Reuse the geosam workflow from your Solar Detection assignment. The function
+     names/arguments below are a sketch — match them to what worked in that assignment. -->
+```
+
+```{r}
+#| label: geosam-solar
+library(geosam)
+
+solar_file <- "data/solar_cafe.rds"
+
+if (!file.exists(solar_file)) {
+  solar_bb <- shop_utm |>
+    st_buffer(200) |>
+    st_transform(4326) |>
+    st_bbox() |>
+    as.numeric()            # c(xmin, ymin, xmax, ymax)
+  
+  solar_det <- sam_detect(
+    bbox   = solar_bb,
+    text   = "solar panel",
+    source = "mapbox",
+    zoom   = 19
+  )
+  saveRDS(sam_as_sf(solar_det), solar_file)
+}
+
+solar <- readRDS(solar_file)
+
+leaflet() |>
+  addProviderTiles(providers$Esri.WorldImagery) |>
+  addPolygons(data = st_transform(solar, 4326), color = "yellow", weight = 2,
+              fillOpacity = 0.3) |>
+  addMarkers(data = shop, popup = "Kissa Kaimukī") |>
+  setView(lng = shop_info$lon, lat = shop_info$lat, zoom = 18)
+```
+
+## Step 7 – Conclusion
+
+<!-- The numbers below fill in automatically when you render. Edit the wording so it matches what your maps actually show. -->
+
+Kissa Kaimukī's Waiʻalae Avenue location is worth investing in because it puts a different kind of café where coffee demand is already proven. There are `r n_1k` cafés within 1 km, which tells me people in this neighborhood already buy coffee regularly, but they mostly serve espresso drinks to go, so a slow-coffee kissaten with a Japanese food menu fills a gap instead of copying them. The ACS data shows that `r scales::percent(acs_tbl$"Age 18–34"[2], 1)` of residents within 3 km are 18–34 and `r scales::percent(acs_tbl$"Bachelor's or higher (25+)"[2], 1)` of adults have at least a bachelor's degree, which fits the students and young professionals I'm targeting. The shop tract's median household income of `r scales::dollar(shop_tract$med_hh_incomeE)` is in line with a $5–7 pour-over. Daytime demand is also strong: `r scales::comma(sum(jobs_nbhd$C000))`jobs are located within 3 km, led by`r tolower(top_industry)`, and LODES shows workers commuting into the shop tract from all over the island. About`r scales::comma(iso_stats$residents[iso_stats$type == "10-min walk"\])`people live within a 10-minute walk, which matters because morning traffic shrinks the 5-minute drive area by`r scales::percent(rush_loss, 1)`, so walk-in and bus customers will be the core of the morning rush. Being close to Chaminade, UH Mānoa, schools and clinics gives a steady base of students, staff and visitors on weekdays. Honolulu County had`r n_events\` outage events in 2025, so a battery backup for the espresso machine and refrigerators is a reasonable small investment rather than a reason to avoid the site. Overall, the data points to a walkable, educated, coffee-drinking neighborhood where a distinctive Japanese café can win loyal regulars instead of fighting chains on price and speed.
