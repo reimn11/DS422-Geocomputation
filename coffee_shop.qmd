@@ -15,7 +15,7 @@ execute:
 ---
 
 ```{r}
-#reticulate::use_condaenv("geosam", required = TRUE)
+reticulate::use_condaenv("geosam", required = TRUE)
 ```
 
 ```{r}
@@ -34,9 +34,6 @@ library(kableExtra)
 options(tigris_use_cache = TRUE)
 sf_use_s2(FALSE)
 
-# Run these once in the console (NOT in the qmd) if you haven't already:
-# census_api_key("YOUR_KEY", install = TRUE)
-# mb_access_token("pk.YOUR_MAPBOX_TOKEN", install = TRUE)
 
 hi_crs <- 32604   # UTM zone 4N, meters, good for Oʻahu
 ```
@@ -78,7 +75,21 @@ oahu_bb <- c(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.73)
 cafe_query <- opq(bbox = oahu_bb, timeout = 180) |>
   add_osm_features(features = list("amenity" = "cafe", "shop" = "coffee"))
 
-osm_raw <- osmdata_sf(cafe_query)
+osm_file <- "data/osm_cafes.rds"
+
+if (!file.exists(osm_file)) {
+  servers <- c("https://overpass-api.de/api/interpreter",
+               "https://overpass.kumi.systems/api/interpreter",
+               "https://overpass.private.coffee/api/interpreter")
+  for (s in servers) {
+    set_overpass_url(s)
+    res <- tryCatch(osmdata_sf(cafe_query), error = function(e) NULL)
+    if (!is.null(res)) { saveRDS(res, osm_file); break }
+    message("Failed: ", s, " - trying next server")
+  }
+}
+
+osm_raw <- readRDS(osm_file)
 
 cafe_points <- as.data.frame(osm_raw$osm_points)
 
@@ -456,32 +467,31 @@ However, traffic cuts off competitors even faster: the number of competing café
 
 ## Step 6 – Do you need a generator?
 
-## Data not available at the time of submission.
+::: callout-note
+## About the data source
 
-12:36に撮った、黄色い「Co
+The assignment links to the [EAGLE-I Power Outage Data 2025 dataset](https://www.osti.gov/biblio/3012826) (ORNL). When I tried to download it on December 1, 2026, the ORNL Constellation data portal showed a system outage, and downloads were still unavailable when I checked again that evening.
+
+![ORNL Constellation dataset page for EAGLE-I Power Outage Data 2025, showing the system outage on December 1, 2026](eaglei_outage.png){width="80%" fig-align="center"}
+
+Instead, I used `hawaii_outages_2025.feather`, the Hawaiʻi subset of the same 2025 EAGLE-I data that I used in an earlier assignment in this course. It has the same columns as the ORNL file (FIPS code, county, state, customers out, and timestamp) and covers all of 2025 at 15-minute intervals.
+:::
+
+EAGLE-I records how many customers are without power in each county every 15 minutes.
 
 ```{r}
 #| label: eaglei-load
-cache_file <- "data/eaglei_honolulu_2025.rds"
-
-if (!file.exists(cache_file)) {
-  raw <- data.table::fread("data/eaglei_outages_2025.csv")
-  # older EAGLE-I files call the customers-out column "sum"
-  if ("sum" %in% names(raw)) data.table::setnames(raw, "sum", "customers_out")
-  raw[as.integer(fips_code) == 15003] |>
-    as_tibble() |>
-    saveRDS(cache_file)
-  rm(raw); gc()
-}
-
-hon_out <- readRDS(cache_file) |>
-  # EAGLE-I timestamps are treated as UTC here; check the dataset's README and
-  # drop the with_tz() if your file is already in local time
-  mutate(time = with_tz(as_datetime(run_start_time, tz = "UTC"), "Pacific/Honolulu")) |>
+hon_out <- arrow::read_feather("data/hawaii_outages_2025.feather") |>
+  filter(fips_code == 15003) |>                       # Honolulu County
+  mutate(time = with_tz(run_start_time, "Pacific/Honolulu")) |>
+  # EAGLE-I only keeps rows when someone is out, so fill the missing
+  # 15-minute intervals with 0 customers out
+  complete(time = seq(min(time), max(time), by = "15 min"),
+           fill = list(customers_out = 0)) |>
   arrange(time)
 ```
 
-EAGLE-I records how many customers are out every 15 minutes. With \~300,000 customers, a handful of people are almost always out somewhere on the island, so I count an **outage event** as a continuous run of 15-minute intervals with at least **100 customers** out.
+With about 300,000 customers, a handful of people are almost always out somewhere on the island, so I count an **outage event** as a continuous run of 15-minute intervals with at least **100 customers** out.
 
 ```{r}
 #| label: eaglei-events
@@ -500,7 +510,7 @@ n_events  <- nrow(events)
 big_event <- slice_max(events, peak_customers, n = 1)
 ```
 
-In 2025, Honolulu County had **`r n_events`** outage events affecting at least `r min_customers` customers. The largest peaked at **`r scales::comma(big_event$peak_customers)`** customers on `r format(big_event$start, "%B %d")`.
+In 2025, Honolulu County had **`r n_events`** outage events affecting at least `r min_customers` customers. The largest peaked at **`r scales::comma(big_event$peak_customers)`** customers on `r format(big_event$start, "%B %d")`. The median event lasted `r round(median(events$hours), 1)` hours.
 
 ```{r}
 #| label: eaglei-plot
@@ -528,49 +538,59 @@ events |>
   theme_minimal()
 ```
 
-<!-- TODO: decide — e.g. "outages are frequent but short, so a battery backup for the espresso/refrigeration is enough instead of a full generator." -->
+Outages in Honolulu County are frequent but mostly small. There were `r n_events` events with at least 100 customers out in 2025, more than one per day on average, and the median event lasted only `r round(median(events$hours), 1)` hours. Outages happened all year rather than in one storm season, and the only very large one, around 38,000 customers in late January or early February, stands out from everything else. December shows almost no events, which is more likely missing data than a truly quiet month, so the yearly count is probably a slight undercount. Because most outages are short and affect only a small part of the island, a full generator is not worth the cost for a small café. A battery backup (UPS) for the espresso machine, the POS system, and the walk-in refrigerator would keep the shop running through short outages and protect stock during a rare large one.
 
 ## Bonus – ML-predicted solar
 
-```{=html}
-<!-- Reuse the geosam workflow from your Solar Detection assignment. The function
-     names/arguments below are a sketch — match them to what worked in that assignment. -->
-```
+`geosam` runs Meta's Segment Anything Model 3 (SAM3) on satellite imagery, and `sam_detect()` returns a polygon for every object that matches a text prompt. The code below shows how I would detect solar panels within 200 m of the shop. Running SAM3 on my laptop's CPU took too long, so I did not run it here.
 
 ```{r}
 #| label: geosam-solar
+#| eval: false
 library(geosam)
 
-solar_file <- "data/solar_cafe.rds"
+solar_bb <- shop_utm |>
+  st_buffer(200) |>
+  st_transform(4326) |>
+  st_bbox() |>
+  as.numeric()            # c(xmin, ymin, xmax, ymax)
 
-if (!file.exists(solar_file)) {
-  solar_bb <- shop_utm |>
-    st_buffer(200) |>
-    st_transform(4326) |>
-    st_bbox() |>
-    as.numeric()            # c(xmin, ymin, xmax, ymax)
-  
-  solar_det <- sam_detect(
-    bbox   = solar_bb,
-    text   = "solar panel",
-    source = "mapbox",
-    zoom   = 19
-  )
-  saveRDS(sam_as_sf(solar_det), solar_file)
-}
+solar_det <- sam_detect(
+  bbox   = solar_bb,
+  text   = "solar panel",
+  source = "mapbox",
+  zoom   = 19
+)
+solar <- sam_as_sf(solar_det)
+```
 
-solar <- readRDS(solar_file)
+Instead, I used the island-wide SAM3 results for Oʻahu from my earlier Solar Detection assignment (`oahu_solar_dedup_simple.geojson`). These were produced with the same model on the TACC Vista supercomputer, so they show the same ML-predicted solar without running the model again.
+
+```{r}
+#| label: solar-near-shop
+solar_oahu <- st_read("data/oahu_solar_dedup_simple.geojson", quiet = TRUE) |>
+  filter(!st_is_empty(geometry)) |>
+  st_make_valid() |>
+  st_transform(hi_crs)
+
+solar_near <- st_filter(solar_oahu, st_buffer(shop_utm, 200)) |>
+  mutate(area_m2 = as.numeric(st_area(geometry)))
+
+n_solar    <- nrow(solar_near)
+solar_area <- sum(solar_near$area_m2)
 
 leaflet() |>
   addProviderTiles(providers$Esri.WorldImagery) |>
-  addPolygons(data = st_transform(solar, 4326), color = "yellow", weight = 2,
-              fillOpacity = 0.3) |>
+  addPolygons(data = st_transform(solar_near, 4326), color = "yellow",
+              weight = 2, fillOpacity = 0.3) |>
+  addCircles(data = shop, radius = 200, color = "white", fill = FALSE,
+             weight = 1, dashArray = "4") |>
   addMarkers(data = shop, popup = "Kissa Kaimukī") |>
-  setView(lng = shop_info$lon, lat = shop_info$lat, zoom = 18)
+  setView(lng = shop_info$lon, lat = shop_info$lat, zoom = 17)
 ```
+
+SAM3 detected `r n_solar` solar panel areas within 200 m of Kissa Kaimukī, covering about `r scales::comma(round(solar_area))` m² in total. <!-- TODO: one sentence after looking at the map: does Lafite Plaza have panels on its roof, and are most panels on homes or on commercial buildings? -->
 
 ## Step 7 – Conclusion
 
-<!-- The numbers below fill in automatically when you render. Edit the wording so it matches what your maps actually show. -->
-
-Kissa Kaimukī's Waiʻalae Avenue location is worth investing in because it puts a different kind of café where coffee demand is already proven. There are `r n_1k` cafés within 1 km, which tells me people in this neighborhood already buy coffee regularly, but they mostly serve espresso drinks to go, so a slow-coffee kissaten with a Japanese food menu fills a gap instead of copying them. The ACS data shows that `r scales::percent(acs_tbl$"Age 18–34"[2], 1)` of residents within 3 km are 18–34 and `r scales::percent(acs_tbl$"Bachelor's or higher (25+)"[2], 1)` of adults have at least a bachelor's degree, which fits the students and young professionals I'm targeting. The shop tract's median household income of `r scales::dollar(shop_tract$med_hh_incomeE)` is in line with a $5–7 pour-over. Daytime demand is also strong: `r scales::comma(sum(jobs_nbhd$C000))`jobs are located within 3 km, led by`r tolower(top_industry)`, and LODES shows workers commuting into the shop tract from all over the island. About`r scales::comma(iso_stats$residents[iso_stats$type == "10-min walk"\])`people live within a 10-minute walk, which matters because morning traffic shrinks the 5-minute drive area by`r scales::percent(rush_loss, 1)`, so walk-in and bus customers will be the core of the morning rush. Being close to Chaminade, UH Mānoa, schools and clinics gives a steady base of students, staff and visitors on weekdays. Honolulu County had`r n_events\` outage events in 2025, so a battery backup for the espresso machine and refrigerators is a reasonable small investment rather than a reason to avoid the site. Overall, the data points to a walkable, educated, coffee-drinking neighborhood where a distinctive Japanese café can win loyal regulars instead of fighting chains on price and speed.
+Kissa Kaimukī's location on Waiʻalae Avenue is worth investing in because it puts a different kind of café on a street where coffee demand is already proven. There are `r n_1k` cafés and tea shops within 1 km, all local independent shops rather than chains, but most of them focus on drinks to go, so a slow-coffee kissaten with a Japanese food menu fills a gap instead of copying them. The ACS data shows that `r scales::percent(acs_tbl$"Age 18–34"[2], 1)` of residents within 3 km are 18–34 and `r scales::percent(acs_tbl$"Bachelor's or higher (25+)"[2], 1)` of adults have a bachelor's degree or higher, and the tract directly northwest of the shop is mostly college students who walk or take the bus. The shop tract's median household income of `r scales::dollar(shop_tract$med_hh_incomeE)` can easily support $5–7 pour-over coffee. Daytime demand is strong as well: `r scales::comma(sum(jobs_nbhd$C000))`jobs are located within 3 km, led by`r tolower(top_industry)`and education, and most people who work in the shop's tract live nearby in East Honolulu. About`r scales::comma(iso_stats$residents[iso_stats$type == "10-min walk"\])`people live within a 10-minute walk, and although morning traffic shrinks the 5-minute drive area by`r scales::percent(rush_loss, 1)`, it cuts the number of reachable competitors even more, from`r iso_stats$cafes[iso_stats$type == "5-min drive (no traffic)"\]`to`r iso_stats$cafes[iso_stats$type == "5-min drive (7:30 AM)"\]`. The space itself lowers start-up costs, because it already has a walk-in refrigerator, a grease trap, and five A/C units from its previous food-service use. Honolulu County had`r n_events`outage events in 2025, but the median event lasted only`r round(median(events\$hours), 1)\` hours, so a battery backup for the espresso machine and refrigeration is enough instead of a full generator. Overall, the data points to a walkable, educated neighborhood with steady student and worker traffic, where a distinctive Japanese café can build loyal regulars by offering an experience the nearby cafés do not.
