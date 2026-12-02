@@ -2,7 +2,7 @@
 title: "GIS & Coffee: Kissa Kaimukī"
 subtitle: "Making the spatial case for a Japanese kissaten-style café on Waiʻalae Avenue"
 author: "Rei Miyashiro Nakaima"
-date: today
+date: today 
 format:
   html:
     toc: true
@@ -589,7 +589,9 @@ leaflet() |>
   setView(lng = shop_info$lon, lat = shop_info$lat, zoom = 17)
 ```
 
-SAM3 detected `r n_solar` solar panel areas within 200 m of Kissa Kaimukī, covering about `r scales::comma(round(solar_area))` m² in total. <!-- TODO: one sentence after looking at the map: does Lafite Plaza have panels on its roof, and are most panels on homes or on commercial buildings? -->
+SAM3 detected `r n_solar` solar panel areas within 200 m of Kissa Kaimukī, covering about `r scales::comma(round(solar_area))` m² in total.
+
+Almost all of the detected panels are on single-family homes in the residential blocks north and south of Waiʻalae Avenue, while the flat commercial roofs along the avenue, including Lafite Plaza, show little or no solar. That leaves room for the café to work with the landlord on rooftop solar, which, combined with the battery backup from Step 6, could lower electricity costs and keep the espresso machine and refrigeration running during short outages.
 
 ## Step 7 – Conclusion
 
