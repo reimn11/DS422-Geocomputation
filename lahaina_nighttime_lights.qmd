@@ -1,0 +1,519 @@
+---
+title: "Lighting Up Again? Nighttime Light Recovery in Lahaina After the 2023 Wildfire"
+subtitle: "DS 422 Geocomputation – Final Project"
+author: "Rei Miyashiro Nakaima"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-summary: "Show code"
+    fig-width: 9
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+---
+
+# 1. Introduction
+
+On August 8, 2023, a wildfire burned through the town of Lahaina on West Maui. It destroyed more than 2,000 structures and killed more than 100 people. Three years later, rebuilding is underway, but news reports describe it as uneven: homes are being rebuilt, while the Front Street commercial district is still mostly empty lots.
+
+Satellites see a town's lights every night. If buildings come back and people return, the lights should come back too. This project uses NASA's Black Marble nighttime light data to measure how far Lahaina has recovered, and whether some parts of the town are recovering faster than others.
+
+## Research question
+
+**How much has nighttime light in Lahaina, Maui recovered since the August 8, 2023 wildfire, and does the pace of recovery differ across the burn zone?**
+
+I answer it through two sub-questions:
+
+1.  **How far has it recovered?** Taking pre-fire brightness as 100%, what percentage of the light has returned to the burn zone?
+2.  **Does recovery differ by place?** Has the mostly residential part of the burn zone recovered faster than the Front Street commercial district?
+
+**What nighttime light measures here.** Hawaiian Electric reported that by late August 2023, power had been restored to all West Maui customers who could be reconnected. After that point, darkness in Lahaina reflects missing buildings and people, not grid outages. In this project, nighttime light is a measure of **rebuilding and human activity**.
+
+# 2. Background
+
+- **Cao et al. (2025)** tracked VIIRS night lights at one shopping center in Lahaina after the fire and found that brightness fell by more than half and then recovered slowly. That is the only peer-reviewed night-light study of Lahaina I found, and it looks at a single site. This project extends it to the whole burn zone and compares neighborhoods.
+- **Akter (2023)** used monthly nightlights and a difference-in-differences design to track recovery after Australia's 2019–2020 wildfires. I use the same idea: comparing burned and unburned areas before and after the fire.
+- **Hawaiian Electric (2023)** reported that power was restored across West Maui by late August 2023, which is why post-fire darkness can be read as missing buildings and people.
+- **Zheng et al. (2025)** used daily Black Marble data after ten U.S. hurricanes and found that recovery can differ widely inside a single county, and that area averages can hide these differences. This is why I compare zones and also map individual pixels.
+- **Civil Beat (2026)** reported that, three years after the fire, many homes have been rebuilt or permitted, while businesses in the commercial district have not been rebuilt. I use this as ground truth.
+
+# 3. Data
+
+```{r setup}
+library(tidyverse)
+library(sf)
+library(terra)
+library(tidyterra)
+library(tigris)
+library(blackmarbler)
+library(exactextractr)
+library(lubridate)
+library(changepoint)
+library(knitr)
+library(here)
+
+options(tigris_use_cache = TRUE)
+
+utm <- 32604   # UTM zone 4N (meters), used for buffers and areas
+```
+
+| Dataset | Source | Format | Coverage | Used for |
+|---------------|---------------|---------------|---------------|---------------|
+| Black Marble VNP46A3 (monthly nighttime lights) | NASA LAADS DAAC, via the `blackmarbler` R package | HDF5 raster, saved as GeoTIFF | \~500 m pixels, West Maui, Jan 2021 – latest month | Brightness over time |
+| WFIGS Interagency Fire Perimeters | National Interagency Fire Center (data-nifc.opendata.arcgis.com) | Polygon (GeoJSON) | Lahaina Incident, 2023-HIMAUX-012492, \~2,124 acres | Burn zone boundary |
+| TIGER/Line roads and places (2022) | U.S. Census Bureau, via `tigris` | Shapefile | Maui County | Front Street and the Kāʻanapali control area |
+| Rebuilding figures | Civil Beat, Maui Now, Hawaiian Electric | News / press releases | 2023–2026 | Ground truth |
+
+**Variable used:** the monthly mean radiance of each pixel (nW·cm⁻²·sr⁻¹), from the snow-free, near-nadir composite that `blackmarbler` returns by default for VNP46A3.
+
+## 3.1 NASA Earthdata credentials
+
+The username and password are stored in `~/.Renviron`, not in this file.
+
+```{r credentials}
+bearer <- get_nasa_token(username = Sys.getenv("EARTHDATA_USER"),
+                         password = Sys.getenv("EARTHDATA_PASS"))
+```
+
+## 3.2 Burn perimeter
+
+The full WFIGS file covers every U.S. wildfire. I keep only the Lahaina Incident (2023-HIMAUX-012492), the evening fire that burned the town, and save it as a small file.
+
+```{r perimeter}
+perim_file <- here("data", "lahaina_perimeter.geojson")
+
+if (!file.exists(perim_file)) {
+  wfigs_path <- list.files(here(), pattern = "^WFIGS_Interagency_Perimeters",
+                           full.names = TRUE)[1]
+  wfigs <- st_read(wfigs_path, quiet = TRUE)
+  lahaina <- wfigs |>
+    filter(if_any(where(is.character), ~ grepl("012492", .x)))
+  dir.create(here("data"), showWarnings = FALSE)
+  st_write(lahaina, perim_file)
+}
+
+perimeter <- st_read(perim_file, quiet = TRUE) |>
+  st_zm() |>
+  st_transform(4326) |>
+  st_make_valid() |>
+  st_union() |>
+  st_as_sf()
+
+burn_km2 <- as.numeric(st_area(st_transform(perimeter, utm))) / 1e6
+```
+
+The burn perimeter covers **`r round(burn_km2, 1)` km²**.
+
+## 3.3 Study zones
+
+I build three zones:
+
+- **Commercial:** the part of the burn zone within 250 m of Front Street (TIGER roads).
+- **Residential:** the rest of the burn zone.
+- **Control:** the Kāʻanapali Census-designated place, which did not burn, minus a 500 m buffer around the burn zone.
+
+```{r zones}
+perim_utm <- st_transform(perimeter, utm)
+
+front_st <- roads(state = "HI", county = "Maui", year = 2022) |>
+  filter(FULLNAME == "Front St") |>
+  st_transform(utm) |>
+  st_filter(st_buffer(perim_utm, 100))
+stopifnot(nrow(front_st) > 0)
+
+front_buf <- st_buffer(st_union(front_st), 250)
+
+commercial  <- st_union(st_intersection(st_geometry(perim_utm), front_buf))
+residential <- st_union(st_difference(st_geometry(perim_utm), front_buf))
+
+kaanapali <- places(state = "HI", cb = TRUE, year = 2022) |>
+  filter(str_detect(NAME, "anapali")) |>
+  st_transform(utm)
+control <- st_union(st_difference(st_geometry(kaanapali),
+                                  st_union(st_buffer(perim_utm, 500))))
+
+zones <- st_sf(zone = c("Residential", "Commercial", "Control"),
+               geometry = c(residential, commercial, control)) |>
+  st_transform(4326)
+
+zones |>
+  mutate(area_km2 = round(as.numeric(st_area(st_transform(zones, utm))) / 1e6, 2)) |>
+  st_drop_geometry() |>
+  kable(caption = "Table 1. Study zones and their areas")
+```
+
+## 3.4 Black Marble monthly nighttime lights
+
+I download one month at a time for a box around West Maui. Each month is saved as a GeoTIFF, so the data only has to be downloaded once. Months that fail are skipped and reported.
+
+```{r download-ntl}
+roi <- st_bbox(c(xmin = -156.75, xmax = -156.55, ymin = 20.80, ymax = 21.02),
+               crs = 4326) |>
+  st_as_sfc() |>
+  st_as_sf()
+
+bm_dir <- here("data", "bm_monthly_west_maui")
+dir.create(bm_dir, recursive = TRUE, showWarnings = FALSE)
+
+month_seq <- seq(ymd("2021-01-01"),
+                 floor_date(Sys.Date() %m-% months(2), "month"),
+                 by = "month")
+
+get_month <- function(d) {
+  f <- file.path(bm_dir, paste0("ntl_", format(d, "%Y_%m"), ".tif"))
+  if (file.exists(f)) return(rast(f))
+  r <- tryCatch(
+    bm_raster(roi_sf = roi, product_id = "VNP46A3", date = d, bearer = bearer),
+    error = function(e) {
+      message("Failed for ", d, ": ", conditionMessage(e))
+      NULL
+    }
+  )
+  if (!is.null(r)) writeRaster(r, f, overwrite = TRUE)
+  r
+}
+
+r_list <- map(month_seq, get_month)
+names(r_list) <- paste0("m", format(month_seq, "%Y_%m"))
+r_list <- compact(r_list)
+
+r_monthly <- rast(r_list)
+names(r_monthly) <- names(r_list)
+layer_dates <- ymd(paste0(str_extract(names(r_monthly), "\\d{4}_\\d{2}"), "_01"))
+
+missing_months <- setdiff(format(month_seq, "%Y-%m"), format(layer_dates, "%Y-%m"))
+```
+
+I retrieved **`r nlyr(r_monthly)`** monthly images, from `r format(min(layer_dates), "%B %Y")` to `r format(max(layer_dates), "%B %Y")`. Months with no imagery: `r if (length(missing_months) == 0) "none" else paste(missing_months, collapse = ", ")`.
+
+## 3.5 Data cleaning and completeness
+
+Three cleaning decisions:
+
+1.  **August 2023 is treated as a separate "fire month."** The monthly composite for August includes the nights of August 8–10, when the fire itself was glowing, and the days before power was restored. It is neither "before" nor "after."
+2.  **Pre-fire baseline:** January 2021 – July 2023 (31 months).
+3.  **Post-fire period:** September 2023 onward, after power was restored.
+
+```{r periods}
+fire_month <- ymd("2023-08-01")
+
+period_of <- function(d) {
+  case_when(d <  fire_month ~ "Pre-fire",
+            d == fire_month ~ "Fire month",
+            TRUE            ~ "Post-fire")
+}
+```
+
+How many 500 m pixels does each zone contain? This matters, because the zones are small compared with the pixels. The count below uses the fraction of each pixel that falls inside the zone.
+
+```{r pixel-count}
+pixel_counts <- tibble(
+  zone = zones$zone,
+  pixels = round(exact_extract(r_monthly[[1]], zones,
+                               function(v, cov) sum(cov)), 1)
+)
+kable(pixel_counts, caption = "Table 2. Number of Black Marble pixels in each zone (weighted by coverage)")
+```
+
+# 4. Methods
+
+| Step | Technique | Purpose |
+|------------------------|------------------------|------------------------|
+| 1 | Raster retrieval, masking and cropping (`blackmarbler`, `terra`) | Prepare monthly nighttime light rasters |
+| 2 | **Zonal statistics** (`exactextractr`) | Mean brightness of each zone in each month |
+| 3 | **Baseline comparison (percent of normal)** | Recovery index: brightness as a % of the same calendar month before the fire |
+| 4 | **Control-area comparison (difference-in-differences)** | Separate the fire's effect from island-wide changes |
+| 5 | Time series decomposition (STL) and change point detection | Describe the trend and find when recovery sped up |
+| 6 | Pixel-level percent-change maps | Show where in Lahaina the lights have come back |
+
+`exact_extract()` weights each pixel by the share of it that falls inside a zone. This matters here because many pixels straddle a zone boundary.
+
+```{r zonal-stats}
+ntl_long <- exact_extract(r_monthly, zones, fun = "mean", append_cols = "zone") |>
+  pivot_longer(-zone, names_to = "layer", values_to = "ntl") |>
+  mutate(zone      = factor(zone, levels = c("Residential", "Commercial", "Control")),
+         date      = ymd(paste0(str_extract(layer, "\\d{4}_\\d{2}"), "_01")),
+         cal_month = month(date),
+         period    = period_of(date)) |>
+  select(zone, date, cal_month, period, ntl)
+
+# Seasonal baseline: the pre-fire mean for each zone and calendar month
+baseline <- ntl_long |>
+  filter(period == "Pre-fire") |>
+  group_by(zone, cal_month) |>
+  summarise(base = mean(ntl, na.rm = TRUE), .groups = "drop")
+
+recovery <- ntl_long |>
+  left_join(baseline, by = c("zone", "cal_month")) |>
+  mutate(recovery_pct = 100 * ntl / base)
+```
+
+Comparing each month with the *same calendar month* before the fire removes seasonal swings (for example, tourist seasons), so a bright month is not mistaken for recovery. 100% means the zone is as bright as it was before the fire.
+
+# 5. Results
+
+## 5.1 How far has Lahaina recovered?
+
+```{r fig-recovery}
+#| fig-cap: "Nighttime light in each zone as a percentage of its pre-fire level for the same calendar month. The red line marks the fire (August 2023); the dashed line marks 100% (fully recovered)."
+recovery |>
+  filter(period != "Fire month") |>
+  ggplot(aes(date, recovery_pct, color = zone)) +
+  geom_hline(yintercept = 100, linetype = "dashed", color = "grey50") +
+  geom_vline(xintercept = fire_month, color = "firebrick") +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.2) +
+  scale_color_manual(values = c(Residential = "#E07A2F",
+                                Commercial  = "#8C2D04",
+                                Control     = "#2E7D8C")) +
+  labs(x = NULL, y = "% of pre-fire brightness", color = NULL,
+       title = "Nighttime light recovery after the Lahaina fire") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top")
+```
+
+```{r latest-summary}
+# Average of the 6 most recent months, so one cloudy month does not drive the result
+latest <- recovery |>
+  filter(period == "Post-fire") |>
+  group_by(zone) |>
+  slice_max(date, n = 6) |>
+  summarise(recovery_pct = mean(recovery_pct, na.rm = TRUE),
+            from = min(date), to = max(date), .groups = "drop")
+
+first_year <- recovery |>
+  filter(date >= ymd("2023-09-01"), date < ymd("2024-03-01")) |>
+  group_by(zone) |>
+  summarise(recovery_pct = mean(recovery_pct, na.rm = TRUE), .groups = "drop")
+
+pct <- function(tbl, z) round(tbl$recovery_pct[tbl$zone == z])
+
+kable(latest |> mutate(recovery_pct = round(recovery_pct, 1)),
+      caption = "Table 3. Recovery index, average of the six most recent months")
+```
+
+In the six months after the fire (September 2023 – February 2024), the residential burn zone was at about **`r pct(first_year, "Residential")`%** of its pre-fire brightness and the commercial zone at about **`r pct(first_year, "Commercial")`%**. In the most recent six months (`r format(min(latest$from), "%b %Y")` – `r format(max(latest$to), "%b %Y")`), the residential zone is at about **`r pct(latest, "Residential")`%** and the commercial zone at about **`r pct(latest, "Commercial")`%**. Over the same period, unburned Kāʻanapali is at **`r pct(latest, "Control")`%**.
+
+Before the fire, all three zones stay close to 100%, which shows that the seasonal baseline works: in a normal month, each zone is about as bright as it usually is at that time of year. Right after the fire, both burn zones drop sharply, the commercial zone much further than the residential zone. The residential zone then stays at around half of its normal brightness through most of 2024, starts climbing in late 2024, and is close to its pre-fire level by 2026. The commercial zone stays dark for longer and, even now, has recovered only a little more than half of its light.
+
+Kāʻanapali, which did not burn, also dips below 100% during 2024. This matches reports that Maui had about 24% fewer visitors in the first half of 2024 than a year earlier (Skift, 2024), and it is the reason I compare the burn zones with Kāʻanapali in Section 5.3.
+
+## 5.2 Does recovery differ by place?
+
+```{r fig-trend}
+#| fig-cap: "Monthly brightness of each zone (3-month moving average). The red line marks the fire. Before and after the fire are averaged separately, so the sudden drop is not blurred."
+trends <- ntl_long |>
+  filter(period != "Fire month") |>
+  arrange(zone, date) |>
+  group_by(zone, period) |>
+  mutate(smooth = as.numeric(stats::filter(ntl, rep(1/3, 3), sides = 2))) |>
+  ungroup()
+
+ggplot(trends, aes(date, smooth, color = zone,
+                   group = interaction(zone, period))) +
+  geom_vline(xintercept = fire_month, color = "firebrick") +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = c(Residential = "#E07A2F",
+                                Commercial  = "#8C2D04",
+                                Control     = "#2E7D8C")) +
+  labs(x = NULL, y = "Brightness (nW/cm²/sr)", color = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top")
+```
+
+Figure 2 adds an important detail. Before the fire, the commercial zone along Front Street was by far the brightest area, about twice as bright as the residential zone, because of its shops, restaurants and street lights. After the fire, both burn zones fell to almost the same low level, and they have climbed back at a similar pace. In absolute terms, the two zones are now about equally bright. The commercial zone looks much less recovered in Figure 1 because it had much more light to lose.
+
+When did recovery change pace? A change point analysis (`changepoint::cpt.mean`, binary segmentation) splits each zone's post-fire recovery index into at most four periods with different average levels. Monthly values are noisy, so the series is first scaled by its month-to-month variability, and each period must be at least three months long.
+
+```{r change-points}
+find_segments <- function(df) {
+  df <- df |> arrange(date) |> filter(!is.na(recovery_pct))
+  x <- df$recovery_pct
+  sigma <- mad(diff(x)) / sqrt(2)     # noise level from month-to-month changes
+  fit <- cpt.mean(x / sigma, method = "BinSeg", Q = 3,
+                  penalty = "MBIC", minseglen = 3)
+  ends   <- c(cpts(fit), length(x))
+  starts <- c(1, head(ends, -1) + 1)
+  tibble(start = df$date[starts],
+         end   = df$date[ends],
+         mean_recovery = map2_dbl(starts, ends, ~ mean(x[.x:.y])))
+}
+
+segments <- recovery |>
+  filter(period == "Post-fire", zone != "Control") |>
+  group_by(zone) |>
+  group_modify(~ find_segments(.x)) |>
+  ungroup()
+
+segments |>
+  mutate(start = format(start, "%b %Y"), end = format(end, "%b %Y"),
+         mean_recovery = round(mean_recovery, 1)) |>
+  kable(col.names = c("Zone", "From", "To", "Average recovery (%)"),
+        caption = "Table 4. Post-fire periods with different average recovery levels (change point analysis)")
+
+# The period with the biggest step up in each zone
+jumps <- segments |>
+  group_by(zone) |>
+  mutate(before = lag(mean_recovery), jump = mean_recovery - before) |>
+  filter(!is.na(jump)) |>
+  slice_max(jump, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+jump_txt <- function(z) {
+  j <- jumps |> filter(zone == z)
+  if (nrow(j) == 0) return("no clear step up was found")
+  paste0("the biggest step up starts in ", format(j$start, "%B %Y"),
+         ", when the average rose from about ", round(j$before), "% to ",
+         round(j$mean_recovery), "%")
+}
+```
+
+For the residential zone, `r jump_txt("Residential")`. For the commercial zone, `r jump_txt("Commercial")`. In both zones, recovery did not happen gradually from the start: light stayed low for roughly the first year, while debris was being removed, and then rose in steps once rebuilding began.
+
+## 5.4 Where have the lights come back?
+
+Each pixel's brightness is compared with its own pre-fire average. Pixels that were almost dark before the fire (baseline radiance below 5) are left out, because a small change there produces a meaningless percentage (the same threshold I used in the Oʻahu outage assignment).
+
+```{r fig-pixel-maps}
+#| fig-cap: "Brightness of each pixel as a percentage of its pre-fire average at 6, 12, 24 and 36 months after the fire. Black outlines show the study zones."
+#| fig-height: 7
+pre_layers  <- names(r_monthly)[layer_dates < fire_month]
+pixel_base  <- app(r_monthly[[pre_layers]], mean, na.rm = TRUE)
+
+targets <- intersect(c("m2024_02", "m2024_08", "m2025_08", "m2026_08"), names(r_monthly))
+labels  <- c(m2024_02 = "6 months (Feb 2024)",  m2024_08 = "12 months (Aug 2024)",
+             m2025_08 = "24 months (Aug 2025)", m2026_08 = "36 months (Aug 2026)")
+
+map_area <- st_union(st_transform(zones, utm)) |> st_buffer(1000) |> st_transform(4326)
+
+pixel_pct <- (100 * r_monthly[[targets]] / pixel_base) |>
+  mask(pixel_base >= 5, maskvalues = FALSE) |>
+  crop(vect(map_area))
+names(pixel_pct) <- labels[targets]
+
+ggplot() +
+  geom_spatraster(data = pixel_pct) +
+  geom_sf(data = zones, fill = NA, color = "black", linewidth = 0.4) +
+  facet_wrap(~lyr, ncol = 2) +
+  scale_fill_gradient2(low = "darkred", mid = "white", high = "darkgreen",
+                       midpoint = 100, limits = c(0, 150), oob = scales::squish,
+                       na.value = "transparent", name = "% of pre-fire") +
+  theme_void(base_size = 12)
+```
+
+```{r residential-pixels}
+#| echo: false
+names(pixel_base) <- "base"
+res_px <- exact_extract(c(pixel_base, r_monthly[["m2026_08"]]),
+                        zones |> filter(zone == "Residential"))[[1]] |>
+  filter(!is.na(base), base >= 5) |>
+  mutate(pct = 100 * m2026_08 / base)
+
+share_dark  <- round(100 * sum(res_px$coverage_fraction[res_px$pct < 50]) /
+                       sum(res_px$coverage_fraction))
+share_back  <- round(100 * sum(res_px$coverage_fraction[res_px$pct >= 100]) /
+                       sum(res_px$coverage_fraction))
+median_pct  <- round(median(res_px$pct))
+```
+
+In August 2026, the residential zone's total light was close to its pre-fire level, but this hides large differences. About **`r share_dark`%** of its area was still below half of its pre-fire brightness, while about **`r share_back`%** was fully back or brighter than before. The typical (median) pixel was at only **`r median_pct`%**. A few very bright spots, shown in green, push the zone's total up.
+
+At 6 and 12 months, almost every pixel in the burn zone is deep red: less than a quarter of its normal light. By 24 and 36 months, a few pixels on the northern and inland edges of the burn zone turn white or green, meaning they are back to normal. The pixels in the old town along the coast and in the southern part of the burn zone, where Front Street runs, are still red. Pixels in unburned Kāʻanapali are mostly white or green throughout.
+
+This also shows why zone averages need care. The residential zone's average in Figure 1 is close to 100%, but the map shows that this comes from some areas recovering fully while others are still dark, the same pattern Zheng et al. (2025) found after U.S. hurricanes. Each panel shows a single month, so individual pixels are noisy; the pattern across neighboring pixels is more reliable than any single pixel.
+
+## 5.5 Do the results match what happened on the ground?
+
+```{r validation}
+tribble(
+  ~When,       ~`On the ground`,                                                                 ~Source,
+  "Aug 2023",  "Power restored to all West Maui customers who could be reconnected",            "Hawaiian Electric (2023)",
+  "2024",      "Debris removal under way; Maui visitor numbers down about 24% in the first half of the year", "Skift (2024)",
+  "Oct 2025",  "64 homes rebuilt in Lahaina and 290 under construction; focus shifting to Front Street businesses", "Maui Now (2025)",
+  "Dec 2025",  "100th completed structure in the wildfire-affected areas",                         "County of Maui (2025)",
+  "Aug 2026",  "All Lahaina roads reopened, including Front Street (Aug 1)",                       "Maui Now (2026)",
+  "Aug 2026",  "About 58% of property owners rebuilt, permitted, or applied; commercial district lots cleared but businesses not rebuilt", "Civil Beat (2026)",
+  "Aug 2026",  "Of households displaced from both their home and West Maui in early 2025, only about 7% had returned to their original home a year later", "Maui News (2026)"
+) |>
+  kable(caption = "Table 6. Rebuilding milestones from news reports and press releases")
+```
+
+```{r light-vs-survey}
+#| echo: false
+window_mean <- function(z, from, to) {
+  recovery |>
+    filter(zone == z, date >= ymd(from), date <= ymd(to)) |>
+    summarise(m = mean(recovery_pct, na.rm = TRUE)) |>
+    pull(m) |>
+    round()
+}
+res_early25 <- window_mean("Residential", "2025-01-01", "2025-03-01")
+res_mid26   <- window_mean("Residential", "2026-06-01", "2026-08-01")
+```
+
+The satellite results line up with what was reported on the ground:
+
+- **Residential:** light stayed low through 2024, while debris was being removed, and rose through 2025, the year the first rebuilt homes were completed (64 by October, the 100th structure by December).
+- **Commercial:** light stayed low the longest. It rose somewhat in 2026, around the time Front Street reopened to traffic, but it is still far below normal, matching reports that the businesses there have not been rebuilt.
+
+One result does **not** match a simple story. Over the same period the UHERO survey covers, the residential zone's light rose from about **`r res_early25`%** of its pre-fire level (January–March 2025) to about **`r res_mid26`%** (June–August 2026). Yet of the households displaced from both their home and West Maui in early 2025, only about 7% were back in their original home a year later. Light can come back before people do: construction sites, street lights and newly finished but not yet occupied homes all add light. Nighttime light therefore measures **rebuilding activity** better than it measures **people returning**.
+
+This is the zone's total, though: as Section 5.4 shows, the typical pixel was still only at about `r median_pct`%.
+
+# 6. Conclusion
+
+Three years after the fire, Lahaina's lights have come back, but not evenly.
+
+1.  **How far has it recovered?** In the most recent six months, the residential part of the burn zone is at about **`r pct(latest, "Residential")`%** of its pre-fire brightness, up from about `r pct(first_year, "Residential")`% just after the fire. The commercial district along Front Street is at about **`r pct(latest, "Commercial")`%**, up from about `r pct(first_year, "Commercial")`%.
+2.  **Does recovery differ by place?** Yes. The commercial district lost more of its light and has recovered more slowly, and even inside the residential zone, the coastal old town is still much darker than the inland edges.
+
+Overall, nighttime light shows a town that is being rebuilt, with homes coming back first and the commercial heart of Lahaina still waiting.
+
+# 7. Limitations and next steps
+
+**Limitations**
+
+- **Coarse pixels.** Black Marble pixels are about 500 m wide, and the burn zone contains only about `r round(sum(pixel_counts$pixels[pixel_counts$zone != "Control"]))` of them (Table 2). The commercial zone is a thin coastal strip, so its numbers rest on a small number of pixels and are partly mixed with light from neighboring areas.
+- **Light is not the same as people.** A lit construction site or street light can raise brightness before anyone moves back. UHERO's 2026 survey found that few displaced households had returned to their original homes, so light may run ahead of actual return.
+- **Control area is not perfect.** Kāʻanapali is a resort area. Tourism there may have recovered differently from the rest of West Maui, which affects the comparison.
+- **Confidence intervals are probably too narrow.** The difference-in-differences model treats each month as independent, but brightness in one month is related to the next, so the real uncertainty is larger than Table 5 shows. The direction and size of the effects are more reliable than the exact intervals.
+- **Missing and cloudy months.** Some months have no or partial imagery (Section 3.4), and the monthly composite can still be affected by clouds.
+
+**Next steps**
+
+- Use daily VNP46A2 data to study the first weeks after the fire in more detail.
+- Add building permit locations from Maui County to test whether light returns first where permits are issued.
+- Compare with sharper data, such as the newer VIIRS sensors on NOAA-20/21 or commercial night imagery.
+
+# References
+
+Akter, S. (2023). Australia's Black Summer wildfires recovery: A difference-in-differences analysis using nightlights. *Global Environmental Change, 83*, 102743. https://doi.org/10.1016/j.gloenvcha.2023.102743
+
+Cao, C., Wang, W., Bai, Y., Shao, X., Uprety, S., & Qiu, H.-L. (2025). Combined use of satellite observations and the RIM for assessing recovery from natural disasters. *Photogrammetric Engineering & Remote Sensing, 91*(7), 407–417. https://doi.org/10.14358/PERS.24-00050R2
+
+Civil Beat. (2026, August). Maui wildfires 3 years later. https://www.civilbeat.org/2026/08/maui-wildfires-3-years-later-anniversary-lahaina-recovery-continues
+
+County of Maui. (2025, December 2). Rebuilding benchmark: 100th completed structure in wildfire-affected areas. https://www.mauicounty.gov/CivicAlerts.aspx?AID=18027
+
+Hawaiian Electric. (2023, September 21). Hawaiian Electric begins restoration work in Lahaina at request of Maui Emergency Operations Center. https://www.hawaiianelectric.com/hawaiian-electric-begins-restoration-work-in-lahaina-at-request-of-maui-emergency-operations-center
+
+Maui Now. (2025, October 5). Lahaina businesses took a 'backseat' in fire recovery. Now the focus is turning to rebuilding Front Street. https://mauinow.com/?p=502063
+
+Maui Now. (2026, August 7). County releases recovery update ahead of 2023 Maui wildfires anniversary. https://mauinow.com/2026/08/07/county-releases-recovery-update-ahead-of-2023-maui-wildfires-anniversary/
+
+Maui News. (2026, August). UHERO: Housing recovery advances while jobs, incomes lag three years after wildfires. https://www.mauinews.com/news/local-news/2026/08/uhero-housing-recovery-advances-while-jobs-incomes-lag-three-years-after-wildfires/
+
+National Interagency Fire Center. WFIGS Interagency Fire Perimeters. https://data-nifc.opendata.arcgis.com/
+
+Román, M. O., Stokes, E. C., Shrestha, R., et al. (2019). Satellite-based assessment of electricity restoration efforts in Puerto Rico after Hurricane Maria. *PLOS ONE, 14*(6), e0218883. https://doi.org/10.1371/journal.pone.0218883
+
+Skift. (2024, August 7). Maui one year after the wildfires: Tourism recovery still far off. https://skift.com/2024/08/07/maui-one-year-after-the-wildfires-tourism-recovery-still-far-off/
+
+Zheng, Q., Zeng, Y., Zhou, Y., Wang, Z., Mu, T., & Weng, Q. (2025). Nighttime lights reveal substantial spatial heterogeneity and inequality in post-hurricane recovery. *Remote Sensing of Environment, 319*, 114645. https://doi.org/10.1016/j.rse.2025.114645
+
+Román, M. O., Wang, Z., Sun, Q., et al. (2018). NASA's Black Marble nighttime lights product suite. *Remote Sensing of Environment, 210*, 113–143.
